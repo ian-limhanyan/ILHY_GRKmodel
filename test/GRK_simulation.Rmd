@@ -1,0 +1,779 @@
+---
+title: "Genetic Resistant Kernel (GRK) — Simulation Framework"
+subtitle: "An integrative approach to estimating natal dispersal using close-kin genetics and resistance-based connectivity models"
+author: "Your Name"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: flatly
+    highlight: tango
+    toc: true
+    toc_float:
+      collapsed: false
+      smooth_scroll: true
+    toc_depth: 3
+    code_folding: show
+    df_print: paged
+    fig_caption: true
+    fig_width: 9
+    fig_height: 6
+    number_sections: true
+---
+
+```{css, echo=FALSE}
+/* ── Document styling ─────────────────────────────────────── */
+body       { font-family: 'Source Sans Pro', sans-serif; font-size: 15px; }
+h1, h2, h3 { color: #2c3e50; }
+h1.title   { color: #1a252f; font-size: 2em; }
+.subtitle  { color: #7f8c8d; font-size: 1.1em; }
+
+/* Info / result callout boxes */
+.callout-blue {
+  background: #eaf4fb; border-left: 4px solid #2980b9;
+  padding: 10px 16px; border-radius: 4px; margin: 12px 0;
+  font-size: 0.92em;
+}
+.callout-green {
+  background: #eafaf1; border-left: 4px solid #27ae60;
+  padding: 10px 16px; border-radius: 4px; margin: 12px 0;
+  font-size: 0.92em;
+}
+.callout-orange {
+  background: #fef9e7; border-left: 4px solid #f39c12;
+  padding: 10px 16px; border-radius: 4px; margin: 12px 0;
+  font-size: 0.92em;
+}
+.callout-red {
+  background: #fdf2f2; border-left: 4px solid #c0392b;
+  padding: 10px 16px; border-radius: 4px; margin: 12px 0;
+  font-size: 0.92em;
+}
+
+/* Formula display */
+.formula-box {
+  background: #f8f9fa; border: 1px solid #dee2e6;
+  padding: 12px 20px; border-radius: 6px;
+  font-family: 'Courier New', monospace; font-size: 0.95em;
+  margin: 14px 0; text-align: center;
+}
+
+/* Result value highlight */
+.result-value {
+  font-size: 1.3em; font-weight: bold; color: #2980b9;
+}
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  comment = "",
+  fig.align = "center",
+  out.width = "100%"
+)
+```
+
+---
+
+# Overview {.unnumbered}
+
+This document demonstrates the **Genetic Resistant Kernel (GRK)** — a novel integrative framework that combines:
+
+1. **Empirical natal dispersal distance** (σ_PO) estimated from close-kin genetic data via the KINDISPERSE decomposition
+2. **Optimized landscape resistance** (accumulated cost distance) derived from landscape genetic models
+
+The simulation benchmarks GRK against three alternative approaches that each capture only part of the full picture:
+
+| Approach | Distance metric | Bandwidth (σ) source |
+|---|---|---|
+| Euclidean kernel | Straight-line | Correct (σ_PO) but ignores landscape |
+| Expert-opinion RK | Cost distance | Assumed / literature — often arbitrary |
+| IBD/FST-based | Cost distance | Recovered from regression slope — temporal lag |
+| **GRK** | **Cost distance** | **Empirical σ_PO from close-kin** |
+
+---
+
+# Setup & Parameters
+
+## Install and load packages
+
+```{r packages}
+required <- c("terra", "gdistance", "raster", "sp",
+              "ggplot2", "patchwork", "viridis",
+              "dplyr", "tidyr", "scales", "knitr", "kableExtra")
+
+new_pkgs <- required[!required %in% installed.packages()[, "Package"]]
+if (length(new_pkgs)) {
+  message("Installing: ", paste(new_pkgs, collapse = ", "))
+  install.packages(new_pkgs, dependencies = TRUE)
+}
+
+invisible(lapply(required, library, character.only = TRUE))
+message("All packages loaded successfully.")
+```
+
+## Simulation parameters
+
+::: {.callout-blue}
+**All tunable parameters are defined here.** Change values in this chunk to explore different ecological scenarios before re-running the document.
+:::
+
+```{r parameters}
+set.seed(2024)
+
+# ── Grid & source ────────────────────────────────────────────
+GRID       <- 100   # landscape size (GRID × GRID cells)
+SOURCE_X   <- 25    # source population x-coordinate
+SOURCE_Y   <- 50    # source population y-coordinate
+
+# ── True (data-generating) dispersal ────────────────────────
+SIGMA_TRUE   <- 12  # parent-offspring axial SD (landscape units)
+
+# ── Expert-opinion bandwidth (intentionally misspecified) ───
+SIGMA_EXPERT <- 25  # ~2× overestimate — common in practice
+
+# ── IBD simulation settings ──────────────────────────────────
+N_IBD_PAIRS  <- 200   # number of simulated pairwise samples
+N_EFFECTIVE  <- 500   # effective population size
+IBD_NOISE    <- 0.012 # scatter around IBD regression line
+
+# ── Resistance surface features ──────────────────────────────
+BARRIER_X    <- 50   # x-position of central barrier
+BARRIER_HALF <- 6    # half-width of barrier (cells)
+BARRIER_COST <- 25   # resistance value inside barrier (e.g. highway)
+GAP_Y        <- 50   # y-centre of corridor gap through barrier
+GAP_HALF     <- 10   # half-width of corridor gap
+GAP_COST     <- 3    # resistance inside gap (passable corridor)
+PATCH_CX     <- 75   # secondary patch centre x
+PATCH_CY     <- 72   # secondary patch centre y
+PATCH_R      <- 12   # patch radius
+PATCH_COST   <- 8    # resistance inside patch (e.g. urban area)
+
+# Print parameter summary table
+params_df <- data.frame(
+  Parameter   = c("Grid size", "Source (x, y)", "σ_true",
+                  "σ_expert (assumed)", "N IBD pairs",
+                  "N_effective", "Barrier cost", "Gap resistance",
+                  "Patch cost"),
+  Value       = c(paste0(GRID, "×", GRID),
+                  paste0("(", SOURCE_X, ", ", SOURCE_Y, ")"),
+                  SIGMA_TRUE, SIGMA_EXPERT, N_IBD_PAIRS,
+                  N_EFFECTIVE, BARRIER_COST, GAP_COST, PATCH_COST),
+  Description = c("Landscape grid dimensions",
+                  "Coordinates of source population",
+                  "True parent-offspring dispersal SD",
+                  "Expert-assumed bandwidth (overestimate)",
+                  "Simulated pairwise genetic samples",
+                  "Effective population size (IBD)",
+                  "Movement cost inside central barrier",
+                  "Movement cost inside corridor gap",
+                  "Movement cost inside secondary patch")
+)
+
+kable(params_df, caption = "Table 1. Simulation parameters",
+      align = c("l", "c", "l")) |>
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE)
+```
+
+---
+
+# Build the Synthetic Landscape
+
+## Resistance surface function
+
+```{r build-resistance}
+build_resistance <- function() {
+  r <- matrix(1, nrow = GRID, ncol = GRID)
+
+  # Central vertical barrier
+  barrier_cols <- seq(BARRIER_X - BARRIER_HALF, BARRIER_X + BARRIER_HALF)
+  r[, barrier_cols] <- BARRIER_COST
+
+  # Corridor gap through barrier
+  gap_rows <- seq(GAP_Y - GAP_HALF, GAP_Y + GAP_HALF)
+  r[gap_rows, barrier_cols] <- GAP_COST
+
+  # Secondary circular resistance patch
+  for (i in seq_len(GRID)) {
+    for (j in seq_len(GRID)) {
+      if (sqrt((i - PATCH_CY)^2 + (j - PATCH_CX)^2) < PATCH_R)
+        r[i, j] <- PATCH_COST
+    }
+  }
+  return(r)
+}
+
+resist_mat <- build_resistance()
+message("Resistance surface built: ", GRID, "×", GRID,
+        " | range = [", min(resist_mat), ", ", max(resist_mat), "]")
+```
+
+## Figure 1 — Resistance surface {.tabset}
+
+### Map
+
+```{r fig1-resistance, fig.cap="Fig 1. Optimized resistance surface. The central vertical band represents a high-cost barrier (e.g. road/river) bisected by a lower-cost corridor gap. A secondary resistance patch (bottom-right) simulates an urban area."}
+theme_grk <- function(base_size = 11) {
+  theme_minimal(base_size = base_size) +
+    theme(
+      plot.title       = element_text(size = base_size + 1, face = "bold",
+                                      hjust = 0.5, margin = margin(b = 4)),
+      plot.subtitle    = element_text(size = base_size - 1, hjust = 0.5,
+                                      color = "grey45", margin = margin(b = 8)),
+      axis.title       = element_text(size = base_size - 1),
+      axis.text        = element_text(size = base_size - 2, color = "grey40"),
+      legend.title     = element_text(size = base_size - 1),
+      legend.text      = element_text(size = base_size - 2),
+      legend.key.size  = unit(0.5, "cm"),
+      panel.grid.minor = element_blank(),
+      panel.grid.major = element_line(linewidth = 0.3, color = "grey92"),
+      strip.text       = element_text(size = base_size - 1, face = "bold"),
+      plot.caption     = element_text(size = 7, color = "grey55", hjust = 0,
+                                      margin = margin(t = 8))
+    )
+}
+
+SRC_DF <- data.frame(x = SOURCE_X, y = SOURCE_Y)
+
+mat_to_df <- function(mat, value_col) {
+  expand.grid(x = seq_len(GRID), y = seq_len(GRID)) |>
+    mutate(!!value_col := as.vector(t(mat)))
+}
+
+df_resist <- mat_to_df(resist_mat, "resistance")
+
+ggplot(df_resist, aes(x = x, y = y, fill = resistance)) +
+  geom_raster() +
+  geom_point(data = SRC_DF, aes(x = x, y = y), inherit.aes = FALSE,
+             shape = 23, size = 4, fill = "white", colour = "black", stroke = 1.2) +
+  annotate("text", x = SOURCE_X + 5, y = SOURCE_Y + 5,
+           label = "Source", size = 3.2, colour = "white", fontface = "bold") +
+  annotate("text", x = BARRIER_X, y = 85, label = "Barrier",
+           size = 3, colour = "white", angle = 90, fontface = "italic") +
+  annotate("text", x = BARRIER_X, y = GAP_Y,
+           label = "Corridor gap", size = 2.8, colour = "white", angle = 90) +
+  annotate("text", x = PATCH_CX, y = PATCH_CY,
+           label = "Patch", size = 2.8, colour = "white") +
+  scale_fill_viridis_c(option = "plasma", direction = -1,
+                       name = "Resistance\n(cost units)") +
+  coord_fixed(expand = FALSE) +
+  labs(
+    title    = "Optimized resistance surface",
+    subtitle = "Landscape friction to movement  |  white diamond = source population",
+    x = "Longitude (landscape units)", y = "Latitude (landscape units)"
+  ) +
+  theme_grk()
+```
+
+### Resistance value summary
+
+```{r resist-summary}
+data.frame(
+  Feature        = c("Background", "Corridor gap", "Secondary patch", "Barrier"),
+  `Resistance`   = c(1, GAP_COST, PATCH_COST, BARRIER_COST),
+  `Relative cost`= c("1×", paste0(GAP_COST, "×"), paste0(PATCH_COST, "×"),
+                      paste0(BARRIER_COST, "×")),
+  `Ecological analogy` = c("Open/suitable habitat",
+                            "River crossing point / underpass",
+                            "Urban matrix / degraded habitat",
+                            "Highway / river without crossing")
+) |>
+  kable(caption = "Table 2. Resistance surface feature values",
+        align = c("l", "c", "c", "l")) |>
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE)
+```
+
+---
+
+# Close-kin Dispersal Estimation (σ_PO)
+
+::: {.callout-green}
+**KINDISPERSE decomposition formula:**
+
+σ_PO = (1/√2) × √(σ²_1C − σ²_FS)
+
+Under the additive variance model:  
+- Full-sibs share **2** parent-offspring dispersal events → σ²_FS = 2σ²_PO  
+- First cousins share **4** events → σ²_1C = 4σ²_PO  
+- The difference isolates the PO contribution.
+:::
+
+```{r kindisperse}
+simulate_kindisperse <- function(sigma_true, noise_sd = 5) {
+
+  sigma2       <- sigma_true^2
+  var_FS_true  <- 2 * sigma2
+  var_1C_true  <- 4 * sigma2
+
+  # Realistic genomic sampling noise
+  var_FS_obs   <- var_FS_true + rnorm(1, mean = 0, sd = noise_sd)
+  var_1C_obs   <- var_1C_true + rnorm(1, mean = 0, sd = noise_sd * 1.5)
+  var_1C_obs   <- max(var_1C_obs, var_FS_obs + 1)  # biological constraint
+
+  # KINDISPERSE formula
+  sigma_PO_est <- (1 / sqrt(2)) * sqrt(var_1C_obs - var_FS_obs)
+
+  list(
+    sigma_PO  = sigma_PO_est,
+    var_FS    = var_FS_obs,
+    var_1C    = var_1C_obs,
+    delta_var = var_1C_obs - var_FS_obs,
+    bias      = sigma_PO_est - sigma_true
+  )
+}
+
+kin     <- simulate_kindisperse(SIGMA_TRUE)
+SIGMA_PO <- kin$sigma_PO
+```
+
+## Results
+
+```{r kindisperse-table}
+kin_df <- data.frame(
+  Parameter   = c("σ²_FS (full-sib variance, observed)",
+                  "σ²_1C (first-cousin variance, observed)",
+                  "Δσ² = σ²_1C − σ²_FS  [PO-attributable]",
+                  "σ_PO = (1/√2) × √Δσ²  [kernel bandwidth]",
+                  "True σ_PO",
+                  "Estimation bias"),
+  Value       = c(round(kin$var_FS, 3),
+                  round(kin$var_1C, 3),
+                  round(kin$delta_var, 3),
+                  round(SIGMA_PO, 3),
+                  SIGMA_TRUE,
+                  round(kin$bias, 3)),
+  Note        = c("Kinship variance from full-sib dyads",
+                  "Kinship variance from first-cousin dyads",
+                  "Variance attributable to PO dispersal events",
+                  "**Used as GRK bandwidth h**",
+                  "Data-generating truth",
+                  paste0(round(100 * kin$bias / SIGMA_TRUE, 1), "% relative bias"))
+)
+
+kable(kin_df, caption = "Table 3. KINDISPERSE dispersal estimation",
+      align = c("l", "c", "l")) |>
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE) |>
+  row_spec(4, bold = TRUE, background = "#eaf4fb") |>
+  row_spec(6, italic = TRUE, color = "grey40")
+```
+
+::: {.callout-blue}
+**Estimated σ_PO = `r round(SIGMA_PO, 2)` landscape units** (true value = `r SIGMA_TRUE`; bias = `r sprintf("%+.2f", kin$bias)`)  
+This value is used as the bandwidth *h* in the GRK formula: ρ ∝ exp(−R²/2σ_PO²)
+:::
+
+---
+
+# IBD / FST-based Sigma Estimation
+
+::: {.callout-orange}
+**IBD regression formula:**  
+F_ST / (1 − F_ST) ≈ a + b × log(r)  
+Solving for σ: σ_IBD = √( 1 / (4 × N_e × π × b̂) )  
+
+**Key limitation:** reflects *historical* multi-generational gene flow — not contemporary natal dispersal.
+:::
+
+```{r ibd-estimation}
+simulate_IBD_sigma <- function(sigma_true, n_pairs = N_IBD_PAIRS,
+                                Ne = N_EFFECTIVE, noise = IBD_NOISE) {
+  geo_dist <- runif(n_pairs, min = 5, max = 80)
+  b_true   <- 1 / (4 * Ne * pi * sigma_true^2)
+  a_true   <- 0.02
+
+  fst_lin  <- pmax(a_true + b_true * log(geo_dist) + rnorm(n_pairs, 0, noise), 0)
+  ibd_mod  <- lm(fst_lin ~ log(geo_dist))
+  b_est    <- coef(ibd_mod)["log(geo_dist)"]
+  sigma_IBD <- sqrt(1 / (4 * Ne * pi * abs(b_est)))
+
+  list(sigma_IBD = as.numeric(sigma_IBD),
+       b_true = b_true, b_est = as.numeric(b_est),
+       geo_dist = geo_dist, fst_lin = fst_lin,
+       model = ibd_mod)
+}
+
+ibd       <- simulate_IBD_sigma(SIGMA_TRUE)
+SIGMA_IBD <- ibd$sigma_IBD
+```
+
+## IBD regression plot
+
+```{r fig-ibd, fig.cap="Fig 2. Simulated isolation-by-distance. Each point is a pairwise genetic distance vs. log(geographic distance). The slope b̂ is used to back-calculate σ_IBD."}
+ibd_plot_df <- data.frame(
+  log_geo = log(ibd$geo_dist),
+  fst_lin = ibd$fst_lin
+)
+
+ggplot(ibd_plot_df, aes(x = log_geo, y = fst_lin)) +
+  geom_point(alpha = 0.35, size = 1.8, colour = "#3498db") +
+  geom_smooth(method = "lm", se = TRUE, colour = "#e74c3c",
+              fill = "#fadbd8", linewidth = 1) +
+  annotate("text", x = min(ibd_plot_df$log_geo) + 0.1,
+           y = max(ibd_plot_df$fst_lin) * 0.95,
+           label = paste0("b̂ = ", formatC(ibd$b_est, format = "e", digits = 2),
+                          "\nσ_IBD = ", round(SIGMA_IBD, 2)),
+           hjust = 0, size = 3.5, colour = "#c0392b", fontface = "italic") +
+  labs(
+    title    = "Isolation by distance (IBD) regression",
+    subtitle = "F_ST/(1-F_ST) ~ log(geographic distance)",
+    x        = "log(geographic distance)",
+    y        = expression(F[ST] / (1 - F[ST]))
+  ) +
+  theme_grk()
+```
+
+## IBD results table
+
+```{r ibd-table}
+ibd_df <- data.frame(
+  Parameter   = c("True slope (b)", "Estimated slope (b̂)",
+                  "σ_true", "σ_IBD (recovered)",
+                  "IBD bias"),
+  Value       = c(formatC(ibd$b_true, format = "e", digits = 3),
+                  formatC(ibd$b_est,  format = "e", digits = 3),
+                  SIGMA_TRUE,
+                  round(SIGMA_IBD, 3),
+                  round(SIGMA_IBD - SIGMA_TRUE, 3)),
+  Note        = c("b = 1/(4Nₑπσ²)",
+                  "From linear regression",
+                  "Data-generating truth",
+                  "σ = √(1/(4Nₑπb̂))",
+                  paste0(round(100*(SIGMA_IBD-SIGMA_TRUE)/SIGMA_TRUE, 1),
+                         "% relative bias"))
+)
+
+kable(ibd_df, caption = "Table 4. IBD-based dispersal estimation",
+      align = c("l", "c", "l")) |>
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE) |>
+  row_spec(4, bold = TRUE, background = "#fef9e7")
+```
+
+::: {.callout-orange}
+**IBD-estimated σ = `r round(SIGMA_IBD, 2)` landscape units** (bias = `r sprintf("%+.2f", SIGMA_IBD - SIGMA_TRUE)`, `r round(100*(SIGMA_IBD - SIGMA_TRUE)/SIGMA_TRUE, 1)`%).  
+Note: IBD reflects historical multi-generational dispersal — its temporal lag typically causes overestimation in contemporary landscapes.
+:::
+
+---
+
+# Accumulated Cost Distance
+
+```{r cost-distance}
+compute_cost_distance <- function(resist_matrix, src_x, src_y) {
+
+  r_raster <- raster::raster(
+    resist_matrix,
+    xmn = 0, xmx = GRID, ymn = 0, ymx = GRID
+  )
+
+  tr <- gdistance::transition(
+    r_raster,
+    transitionFunction = function(x) 1 / mean(x),
+    directions = 8
+  )
+  tr <- gdistance::geoCorrection(tr, type = "c")
+
+  src        <- sp::SpatialPoints(cbind(src_x, src_y))
+  cost_raster <- gdistance::accCost(tr, src)
+  cost_mat    <- raster::as.matrix(cost_raster)
+
+  list(cost_mat = cost_mat)
+}
+
+cd       <- compute_cost_distance(resist_mat, SOURCE_X, SOURCE_Y)
+cost_mat <- cd$cost_mat
+
+euclid_mat <- outer(
+  seq_len(GRID), seq_len(GRID),
+  FUN = function(row, col) sqrt((row - SOURCE_Y)^2 + (col - SOURCE_X)^2)
+)
+
+message("Cost distance computed | range = [",
+        round(min(cost_mat, na.rm = TRUE), 1), ", ",
+        round(max(cost_mat, na.rm = TRUE), 1), "]")
+```
+
+## Figure — Accumulated cost distance
+
+```{r fig-cost, fig.cap="Fig 3. Accumulated least-cost distance (R_ij) from the source population. The barrier deforms the isoclines; the corridor gap allows cheaper passage to the right side of the landscape."}
+df_cost <- mat_to_df(cost_mat, "cost_dist")
+
+ggplot(df_cost, aes(x = x, y = y, fill = cost_dist)) +
+  geom_raster() +
+  geom_point(data = SRC_DF, aes(x = x, y = y), inherit.aes = FALSE,
+             shape = 23, size = 4, fill = "white", colour = "black", stroke = 1.2) +
+  scale_fill_viridis_c(option = "viridis", name = "Accumulated\ncost",
+                       labels = scales::comma_format(accuracy = 1)) +
+  coord_fixed(expand = FALSE) +
+  labs(
+    title    = "Accumulated cost distance",
+    subtitle = expression(paste("Least-cost path distance  ", italic(R[i %->% j]),
+                                "  radiating from source  |  8-directional Dijkstra")),
+    x = "Longitude (landscape units)", y = "Latitude (landscape units)"
+  ) +
+  theme_grk()
+```
+
+---
+
+# Compute All Four Kernels
+
+::: {.callout-blue}
+**Core kernel formula (Gaussian):**  
+ρ ∝ exp( −D² / (2σ²) )
+
+where D is either **Euclidean distance** (ignores landscape) or **accumulated cost distance** (landscape-aware), and σ is the kernel bandwidth from one of three sources.
+:::
+
+```{r kernels}
+gaussian_kernel <- function(dist_mat, sigma) {
+  rho <- exp(-dist_mat^2 / (2 * sigma^2))
+  rho / max(rho, na.rm = TRUE)   # normalise to [0, 1]
+}
+
+kernel_euclidean <- gaussian_kernel(euclid_mat, SIGMA_PO)     # naive
+kernel_expert    <- gaussian_kernel(cost_mat,   SIGMA_EXPERT)  # expert-opinion
+kernel_IBD       <- gaussian_kernel(cost_mat,   SIGMA_IBD)     # IBD-derived
+kernel_GRK       <- gaussian_kernel(cost_mat,   SIGMA_PO)      # GRK
+
+# Bandwidth comparison table
+bw_df <- data.frame(
+  Model           = c("Euclidean kernel", "Expert-opinion RK",
+                      "IBD / FST-based", "GRK (this study)"),
+  `Distance metric` = c("Euclidean", "Cost", "Cost", "Cost"),
+  `σ source`      = c("Close-kin (σ_PO)", "Assumed / literature",
+                      "IBD regression slope", "Close-kin (σ_PO)"),
+  `σ value`       = round(c(SIGMA_PO, SIGMA_EXPERT, SIGMA_IBD, SIGMA_PO), 2),
+  `% bias vs truth` = round(100 * c(SIGMA_PO, SIGMA_EXPERT, SIGMA_IBD, SIGMA_PO) /
+                               SIGMA_TRUE - 100, 1)
+)
+
+kable(bw_df, caption = "Table 5. Kernel bandwidth (σ) across four models",
+      align = c("l", "c", "l", "c", "c"),
+      col.names = c("Model", "Distance metric", "σ source",
+                    "σ value", "% bias vs truth")) |>
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE) |>
+  row_spec(4, bold = TRUE, background = "#eaf4fb")
+```
+
+---
+
+# Figure — GRK Probability Density Map
+
+```{r fig-grk, fig.cap="Fig 4. Genetic Resistant Kernel (GRK) probability density map. Colour encodes the relative probability ρ of successful effective dispersal from the source population (white diamond). The kernel channels through the corridor gap and is attenuated by the secondary patch."}
+HEAT_COLS <- c("#0d0221", "#3b1453", "#c84b31", "#ecb390", "#fef9c7")
+
+ggplot(mat_to_df(kernel_GRK, "density"),
+       aes(x = x, y = y, fill = density)) +
+  geom_raster() +
+  geom_point(data = SRC_DF, aes(x = x, y = y), inherit.aes = FALSE,
+             shape = 23, size = 4, fill = "white", colour = "black", stroke = 1.2) +
+  scale_fill_gradientn(
+    colours = HEAT_COLS,
+    name    = expression(rho ~ "(rel.)"),
+    limits  = c(0, 1), breaks = seq(0, 1, 0.25),
+    labels  = scales::number_format(accuracy = 0.01)
+  ) +
+  coord_fixed(expand = FALSE) +
+  labs(
+    title    = "Genetic Resistant Kernel — effective dispersal probability density",
+    subtitle = bquote(rho[i %->% j] ~ " \u221d " ~
+                        exp(- italic(R)[i %->% j]^2 / (2 * sigma[PO]^2)) ~
+                        " ,  " ~ sigma[PO] ~ "=" ~ .(round(SIGMA_PO, 1))),
+    x = "Longitude (landscape units)", y = "Latitude (landscape units)"
+  ) +
+  theme_grk()
+```
+
+---
+
+# Figure — Four-Model Comparison Panel
+
+```{r fig-comparison, fig.width=15, fig.height=5.5, fig.cap="Fig 5. Side-by-side comparison of four dispersal kernel models. Note how the GRK (rightmost) differs from the Euclidean kernel (ignores the barrier) and from the expert-opinion RK (overestimates reach)."}
+MODEL_LEVELS <- c(
+  "Euclidean kernel\n(ignores landscape)",
+  "Expert-opinion RK\n(overestimated \u03c3)",
+  "IBD/FST-based\n(\u03c3 from regression)",
+  "GRK\n(\u03c3\u209a\u2092 from close-kin)"
+)
+
+df_kernels <- bind_rows(
+  mat_to_df(kernel_euclidean, "density") |> mutate(model = MODEL_LEVELS[1]),
+  mat_to_df(kernel_expert,    "density") |> mutate(model = MODEL_LEVELS[2]),
+  mat_to_df(kernel_IBD,       "density") |> mutate(model = MODEL_LEVELS[3]),
+  mat_to_df(kernel_GRK,       "density") |> mutate(model = MODEL_LEVELS[4])
+) |>
+  mutate(model = factor(model, levels = MODEL_LEVELS))
+
+src_facets <- tidyr::crossing(SRC_DF,
+                               data.frame(model = MODEL_LEVELS)) |>
+  mutate(model = factor(model, levels = MODEL_LEVELS))
+
+sigma_labels <- data.frame(
+  model = factor(MODEL_LEVELS, levels = MODEL_LEVELS),
+  label = c(
+    sprintf("\u03c3 = %.1f\nEuclidean",     SIGMA_PO),
+    sprintf("\u03c3 = %.1f\nExpert",        SIGMA_EXPERT),
+    sprintf("\u03c3 = %.1f\nIBD est.",      round(SIGMA_IBD, 1)),
+    sprintf("\u03c3\u209a\u2092 = %.1f\nClose-kin", round(SIGMA_PO, 1))
+  ),
+  x = 92, y = 8
+)
+
+ggplot(df_kernels, aes(x = x, y = y, fill = density)) +
+  geom_raster() +
+  geom_point(data = src_facets, aes(x = x, y = y), inherit.aes = FALSE,
+             shape = 23, size = 2, fill = "white", colour = "black", stroke = 0.8) +
+  geom_text(data = sigma_labels, aes(x = x, y = y, label = label),
+            inherit.aes = FALSE, size = 2.4, colour = "white",
+            hjust = 1, vjust = 0, lineheight = 1.1) +
+  scale_fill_gradientn(colours = HEAT_COLS, name = expression(rho),
+                       limits = c(0, 1), breaks = seq(0, 1, 0.5)) +
+  facet_wrap(~ model, nrow = 1) +
+  coord_fixed(expand = FALSE) +
+  labs(
+    title    = "Four-model comparison of effective dispersal probability",
+    subtitle = "White diamond = source  |  Colour = relative probability \u03c1",
+    caption  = paste0(
+      "Key: the GRK correctly constrains dispersal through the corridor gap. ",
+      "The Euclidean kernel ignores the barrier. ",
+      "The expert-opinion RK overestimates how far dispersal extends beyond the gap."
+    ),
+    x = "Longitude (landscape units)", y = "Latitude (landscape units)"
+  ) +
+  theme_grk() +
+  theme(legend.position = "right")
+```
+
+---
+
+# Figure — East-West Dispersal Transect
+
+```{r fig-transect, fig.cap="Fig 6. Dispersal probability along a horizontal east-west transect through the source population (y = 50). The shaded region marks the barrier. The GRK (solid red) shows how the landscape resistance realistically constrains effective dispersal beyond the gap."}
+extract_transect <- function(mat, model_name) {
+  row_idx <- GRID - SOURCE_Y + 1
+  data.frame(x = seq_len(GRID), rho = mat[row_idx, ], model = model_name)
+}
+
+TRANSECT_LEVELS <- c(
+  "Euclidean kernel",
+  "Expert-opinion RK",
+  "IBD/FST-based",
+  "GRK (\u03c3\u209a\u2092 close-kin)"
+)
+
+df_transect <- bind_rows(
+  extract_transect(kernel_euclidean, TRANSECT_LEVELS[1]),
+  extract_transect(kernel_expert,    TRANSECT_LEVELS[2]),
+  extract_transect(kernel_IBD,       TRANSECT_LEVELS[3]),
+  extract_transect(kernel_GRK,       TRANSECT_LEVELS[4])
+) |>
+  mutate(model = factor(model, levels = TRANSECT_LEVELS))
+
+ggplot(df_transect, aes(x = x, y = rho, colour = model, linetype = model)) +
+  annotate("rect",
+           xmin = BARRIER_X - BARRIER_HALF, xmax = BARRIER_X + BARRIER_HALF,
+           ymin = -Inf, ymax = Inf, alpha = 0.09, fill = "#c0392b") +
+  annotate("text", x = BARRIER_X, y = 0.96,
+           label = "Barrier (+ gap at y=50)", size = 3,
+           colour = "#c0392b", hjust = 0.5) +
+  geom_vline(xintercept = SOURCE_X, colour = "grey55",
+             linetype = "dotted", linewidth = 0.5) +
+  annotate("text", x = SOURCE_X + 2, y = 0.92,
+           label = "Source", size = 3, colour = "grey45", hjust = 0) +
+  geom_line(linewidth = 1, alpha = 0.9) +
+  scale_colour_manual(
+    name   = "Model",
+    values = c(
+      "Euclidean kernel"          = "#4e9af1",
+      "Expert-opinion RK"         = "#f4a261",
+      "IBD/FST-based"             = "#57cc99",
+      "GRK (\u03c3\u209a\u2092 close-kin)" = "#e63946"
+    )
+  ) +
+  scale_linetype_manual(
+    name   = "Model",
+    values = c(
+      "Euclidean kernel"          = "dashed",
+      "Expert-opinion RK"         = "dotdash",
+      "IBD/FST-based"             = "longdash",
+      "GRK (\u03c3\u209a\u2092 close-kin)" = "solid"
+    )
+  ) +
+  scale_x_continuous(breaks = seq(0, GRID, 20), expand = expansion(mult = 0.01)) +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2),
+                     labels = scales::number_format(accuracy = 0.1),
+                     expand = expansion(mult = 0.01)) +
+  labs(
+    title    = "Dispersal probability along east-west transect",
+    subtitle = bquote("Horizontal slice at y = " ~ .(SOURCE_Y) ~
+                        " through source population"),
+    x        = "Longitude (landscape units)",
+    y        = expression("Relative dispersal probability (" * rho * ")"),
+    caption  = paste0(
+      "The Euclidean kernel (blue) ignores the barrier. ",
+      "The expert-opinion RK (orange) overestimates reach beyond the gap. ",
+      "The GRK (red) provides the most realistic landscape-constrained prediction."
+    )
+  ) +
+  theme_grk() +
+  theme(
+    legend.position   = c(0.88, 0.65),
+    legend.background = element_rect(fill = alpha("white", 0.85), colour = NA),
+    legend.key.size   = unit(0.55, "cm")
+  )
+```
+
+---
+
+# Summary & Parameter Comparison
+
+```{r final-summary-table}
+summary_df <- data.frame(
+  Model             = c("Euclidean kernel", "Expert-opinion RK",
+                        "IBD/FST-based", "GRK (this study)"),
+  `Distance metric` = c("Euclidean", "Cost (LCP)", "Cost (LCP)", "Cost (LCP)"),
+  `σ estimate`      = round(c(SIGMA_PO, SIGMA_EXPERT, SIGMA_IBD, SIGMA_PO), 2),
+  `Bias vs truth`   = paste0(round(100 * c(SIGMA_PO, SIGMA_EXPERT, SIGMA_IBD, SIGMA_PO) /
+                                     SIGMA_TRUE - 100, 1), "%"),
+  `Temporal scale`  = c("Contemporary", "Assumed", "Historical", "Contemporary"),
+  `Data required`   = c("Close-kin genomics", "None (expert opinion)",
+                         "Pairwise FST + Ne", "Close-kin genomics"),
+  `Landscape-aware` = c("No", "Yes", "Yes", "Yes"),
+  `Empirical σ`     = c("Yes", "No", "Partial", "Yes")
+)
+
+kable(summary_df,
+      caption = "Table 6. Final model comparison — GRK vs. three alternative approaches",
+      align   = c("l","c","c","c","c","l","c","c")) |>
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = TRUE) |>
+  row_spec(4, bold = TRUE, background = "#eaf4fb") |>
+  column_spec(1, bold = TRUE)
+```
+
+::: {.callout-green}
+**Simulation summary**
+
+| | Value |
+|---|---|
+| True σ_PO | `r SIGMA_TRUE` |
+| Close-kin estimate (σ_PO) | `r round(SIGMA_PO, 2)` (bias `r sprintf("%+.2f", kin$bias)`) |
+| IBD estimate (σ_IBD) | `r round(SIGMA_IBD, 2)` (bias `r sprintf("%+.2f", SIGMA_IBD - SIGMA_TRUE)`) |
+| Expert-assumed σ | `r SIGMA_EXPERT` (bias `r sprintf("%+.2f", SIGMA_EXPERT - SIGMA_TRUE)`) |
+
+The GRK combines the **lowest-bias σ estimate** (close-kin) with **landscape-realistic distance** (cost), making it uniquely positioned to model contemporary effective natal dispersal.
+:::
+
+---
+
+# Session Info {.unnumbered}
+
+```{r session-info}
+sessionInfo()
+```

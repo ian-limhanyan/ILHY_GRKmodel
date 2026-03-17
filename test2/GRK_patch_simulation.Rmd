@@ -1,0 +1,904 @@
+---
+title: "Genetic Resistant Kernel (GRK) — Patch Connectivity Simulation"
+subtitle: "Comparing four approaches to estimating effective natal dispersal between habitat patches"
+author: "Your Name"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: flatly
+    highlight: tango
+    toc: true
+    toc_float:
+      collapsed: false
+      smooth_scroll: true
+    toc_depth: 3
+    code_folding: show
+    df_print: paged
+    fig_caption: true
+    fig_width: 10
+    fig_height: 7
+    number_sections: true
+---
+
+```{css, echo=FALSE}
+body       { font-family: 'Source Sans Pro', sans-serif; font-size: 15px; }
+h1, h2, h3 { color: #2c3e50; }
+h1.title   { color: #1a252f; font-size: 2em; }
+
+.callout-blue {
+  background: #eaf4fb; border-left: 4px solid #2980b9;
+  padding: 10px 16px; border-radius: 4px; margin: 12px 0; font-size: 0.92em;
+}
+.callout-green {
+  background: #eafaf1; border-left: 4px solid #27ae60;
+  padding: 10px 16px; border-radius: 4px; margin: 12px 0; font-size: 0.92em;
+}
+.callout-orange {
+  background: #fef9e7; border-left: 4px solid #f39c12;
+  padding: 10px 16px; border-radius: 4px; margin: 12px 0; font-size: 0.92em;
+}
+.callout-red {
+  background: #fdf2f2; border-left: 4px solid #c0392b;
+  padding: 10px 16px; border-radius: 4px; margin: 12px 0; font-size: 0.92em;
+}
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo      = TRUE,
+  message   = FALSE,
+  warning   = FALSE,
+  comment   = "",
+  fig.align = "center",
+  out.width = "100%"
+)
+```
+
+---
+
+# Overview {.unnumbered}
+
+This simulation compares **four methods for estimating effective dispersal connectivity between habitat patches**, motivating the Genetic Resistant Kernel (GRK) as the most integrative approach.
+
+| Method | Distance metric | Bandwidth / dispersal source | Key limitation |
+|---|---|---|---|
+| **Straight-line (Euclidean)** | Straight-line | σ_PO (close-kin) | Ignores landscape entirely |
+| **Least-cost path (LCP)** | Accumulated cost | Expert-assumed σ (arbitrary) | Arbitrary bandwidth |
+| **Genetic distance (FST)** | Resistance-based | Empirical but historical | Temporal lag; noise |
+| **GRK** | Accumulated cost | Empirical σ_PO (close-kin) | — |
+
+Eight habitat patches are distributed across a landscape with a high-cost central barrier, a corridor gap, and a secondary resistance patch. Pairwise connectivity among all 28 patch pairs is estimated under each method and compared.
+
+---
+
+# Setup
+
+## Packages
+
+```{r packages}
+required <- c("terra", "gdistance", "raster", "sp",
+              "ggplot2", "patchwork", "viridis",
+              "dplyr", "tidyr", "scales",
+              "knitr", "kableExtra", "ggraph", "igraph")
+
+new_pkgs <- required[!required %in% installed.packages()[,"Package"]]
+if (length(new_pkgs)) install.packages(new_pkgs, dependencies = TRUE)
+invisible(lapply(required, library, character.only = TRUE))
+message("All packages loaded.")
+```
+
+## Parameters
+
+::: {.callout-blue}
+All tunable parameters live here. Adjust σ, barrier settings, or patch positions and re-knit to explore different ecological scenarios.
+:::
+
+```{r parameters}
+set.seed(2024)
+
+# ── Grid ─────────────────────────────────────────────────────────────────────
+GRID         <- 100
+
+# ── Dispersal parameters ──────────────────────────────────────────────────────
+SIGMA_TRUE   <- 12     # true parent-offspring axial SD (landscape units)
+SIGMA_EXPERT <- 22     # expert-assumed bandwidth — deliberately overestimated
+
+# ── Close-kin noise ───────────────────────────────────────────────────────────
+KIN_NOISE    <- 4      # SD of genomic sampling noise on kinship variances
+
+# ── Genetic distance simulation ───────────────────────────────────────────────
+FST_NOISE    <- 0.015  # residual scatter on simulated pairwise FST
+FST_BASELINE <- 0.01   # minimum differentiation at zero distance
+
+# ── Resistance surface ────────────────────────────────────────────────────────
+BARRIER_X    <- 50     # x-position of central barrier
+BARRIER_HALF <- 5      # half-width of barrier (cells)
+BARRIER_COST <- 15     # resistance inside barrier  ← lowered from 25 for visibility
+GAP_Y        <- 50     # y-centre of corridor gap
+GAP_HALF     <- 9      # half-width of gap
+GAP_COST     <- 2      # resistance inside gap
+PATCH2_CX    <- 75     # secondary resistance patch centre x
+PATCH2_CY    <- 72     # secondary resistance patch centre y
+PATCH2_R     <- 11     # patch radius
+PATCH2_COST  <- 7      # resistance inside secondary patch
+
+# ── Eight habitat patches (centroids + radius) ────────────────────────────────
+patches <- data.frame(
+  id    = 1:8,
+  x     = c(18, 18, 35, 65, 65, 82, 78, 85),
+  y     = c(72, 28, 50, 72, 28, 50, 76, 20),
+  r     = c( 6,  5,  5,  6,  5,  5,  4,  4),
+  label = paste0("P", 1:8)
+)
+
+# Print patch table
+kable(patches,
+      caption = "Table 1. Habitat patch definitions",
+      col.names = c("Patch", "x (longitude)", "y (latitude)",
+                    "Radius (cells)", "Label"),
+      align = "ccccc") |>
+  kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                full_width = FALSE)
+```
+
+---
+
+# Build Landscape
+
+## Resistance surface
+
+```{r resistance}
+build_resistance <- function() {
+  r <- matrix(1, nrow = GRID, ncol = GRID)
+
+  # Central vertical barrier
+  bcols <- seq(BARRIER_X - BARRIER_HALF, BARRIER_X + BARRIER_HALF)
+  r[, bcols] <- BARRIER_COST
+
+  # Corridor gap
+  grows <- seq(GAP_Y - GAP_HALF, GAP_Y + GAP_HALF)
+  r[grows, bcols] <- GAP_COST
+
+  # Secondary resistance patch (circular)
+  for (i in seq_len(GRID))
+    for (j in seq_len(GRID))
+      if (sqrt((i - PATCH2_CY)^2 + (j - PATCH2_CX)^2) < PATCH2_R)
+        r[i, j] <- PATCH2_COST
+  r
+}
+
+resist_mat <- build_resistance()
+```
+
+## Helper: matrix → tidy data frame
+
+```{r helpers}
+mat_to_df <- function(mat, value_col) {
+  expand.grid(x = seq_len(GRID), y = seq_len(GRID)) |>
+    mutate(!!value_col := as.vector(t(mat)))
+}
+
+# Shared ggplot theme
+theme_grk <- function(base = 11) {
+  theme_minimal(base_size = base) +
+    theme(
+      plot.title       = element_text(size = base+1, face="bold", hjust=0.5),
+      plot.subtitle    = element_text(size = base-1, hjust=0.5, color="grey45",
+                                      margin = margin(b=8)),
+      axis.title       = element_text(size = base-1),
+      axis.text        = element_text(size = base-2, color="grey40"),
+      legend.title     = element_text(size = base-1),
+      legend.text      = element_text(size = base-2),
+      legend.key.size  = unit(0.45,"cm"),
+      panel.grid.minor = element_blank(),
+      panel.grid.major = element_line(linewidth=0.3, color="grey92"),
+      strip.text       = element_text(size = base-1, face="bold"),
+      plot.caption     = element_text(size=7, color="grey55", hjust=0,
+                                      margin=margin(t=8))
+    )
+}
+
+# Colour ramp for kernel density maps
+HEAT_COLS <- c("#0d0221","#3b1453","#c84b31","#ecb390","#fef9c7")
+```
+
+## Figure 1 — Resistance surface with patches
+
+```{r fig1-resistance, fig.cap="Fig 1. Synthetic resistance surface. Eight circular habitat patches (numbered) are distributed across a landscape divided by a high-cost vertical barrier (central band) with a single corridor gap at y = 50. A secondary resistance patch (bottom-right quadrant) adds landscape complexity."}
+df_resist <- mat_to_df(resist_mat, "resistance")
+
+ggplot(df_resist, aes(x=x, y=y, fill=resistance)) +
+  geom_raster() +
+  # Draw habitat patches as open circles
+  geom_point(data=patches, aes(x=x, y=y), inherit.aes=FALSE,
+             shape=21, size=3.5, fill="white", colour="black", stroke=1.1,
+             alpha=0.85) +
+  geom_text(data=patches, aes(x=x, y=y, label=label), inherit.aes=FALSE,
+            size=2.8, fontface="bold", colour="black") +
+  # Annotations
+  annotate("text", x=BARRIER_X, y=88, label="Barrier",
+           size=3, colour="white", angle=90, fontface="italic") +
+  annotate("text", x=BARRIER_X, y=GAP_Y, label="Gap",
+           size=2.8, colour="white", angle=90) +
+  annotate("text", x=PATCH2_CX, y=PATCH2_CY, label="Resistance\npatch",
+           size=2.5, colour="white", lineheight=0.95) +
+  annotate("segment", x=5, xend=44, y=3, yend=3,
+           colour="white", linewidth=0.4,
+           arrow=arrow(length=unit(0.15,"cm"), ends="both")) +
+  annotate("text", x=24, y=7, label="Left side", size=2.6, colour="white") +
+  annotate("segment", x=56, xend=95, y=3, yend=3,
+           colour="white", linewidth=0.4,
+           arrow=arrow(length=unit(0.15,"cm"), ends="both")) +
+  annotate("text", x=75, y=7, label="Right side", size=2.6, colour="white") +
+  scale_fill_viridis_c(option="plasma", direction=-1,
+                       name="Resistance\n(cost units)") +
+  coord_fixed(expand=FALSE) +
+  labs(title    = "Resistance surface with habitat patches",
+       subtitle = "Patches P1–P3 left of barrier | P4–P8 right of barrier | gap at y = 50",
+       x="Longitude (landscape units)", y="Latitude (landscape units)") +
+  theme_grk()
+```
+
+---
+
+# Step 1 — Close-kin σ_PO Estimation (KINDISPERSE)
+
+::: {.callout-green}
+**Formula:** σ_PO = (1/√2) × √(σ²_1C − σ²_FS)
+
+Under the additive variance model:
+- σ²_FS = 2σ²_PO  (full-sibs: 2 PO dispersal events)
+- σ²_1C = 4σ²_PO  (first cousins: 4 PO events)
+:::
+
+```{r kindisperse}
+simulate_kindisperse <- function(sigma_true, noise_sd = KIN_NOISE) {
+  s2          <- sigma_true^2
+  var_FS_obs  <- 2*s2 + rnorm(1, 0, noise_sd)
+  var_1C_obs  <- 4*s2 + rnorm(1, 0, noise_sd*1.5)
+  var_1C_obs  <- max(var_1C_obs, var_FS_obs + 1)   # biological constraint
+  sigma_est   <- (1/sqrt(2)) * sqrt(var_1C_obs - var_FS_obs)
+  list(sigma_PO  = sigma_est,
+       var_FS    = var_FS_obs,
+       var_1C    = var_1C_obs,
+       delta_var = var_1C_obs - var_FS_obs,
+       bias      = sigma_est - sigma_true)
+}
+
+kin      <- simulate_kindisperse(SIGMA_TRUE)
+SIGMA_PO <- kin$sigma_PO
+
+kin_tbl <- data.frame(
+  Parameter = c("σ²_FS (full-sib, observed)", "σ²_1C (1st-cousin, observed)",
+                "Δσ² = σ²_1C − σ²_FS", "σ_PO (KINDISPERSE estimate)",
+                "σ_true", "Bias"),
+  Value = c(round(kin$var_FS,2), round(kin$var_1C,2), round(kin$delta_var,2),
+            round(SIGMA_PO,3), SIGMA_TRUE, round(kin$bias,3)),
+  Role = c("Full-sib kinship variance","1st-cousin kinship variance",
+           "PO-attributable variance","**GRK kernel bandwidth h**",
+           "Data-generating truth",
+           paste0(round(100*kin$bias/SIGMA_TRUE,1),"% relative bias"))
+)
+
+kable(kin_tbl, caption="Table 2. KINDISPERSE estimation results",
+      align=c("l","c","l")) |>
+  kable_styling(bootstrap_options=c("striped","hover","condensed"),
+                full_width=FALSE) |>
+  row_spec(4, bold=TRUE, background="#eaf4fb") |>
+  row_spec(6, italic=TRUE, color="grey40")
+```
+
+::: {.callout-blue}
+**σ_PO = `r round(SIGMA_PO, 2)` landscape units** (true = `r SIGMA_TRUE`; bias = `r sprintf("%+.2f", kin$bias)`). This becomes the GRK bandwidth *h*.
+:::
+
+---
+
+# Step 2 — Accumulated Cost Distance (All Patches)
+
+```{r cost-distance}
+# Build gdistance transition object once — reused for all 8 patches
+build_transition <- function(resist_matrix) {
+  r_rast <- raster::raster(resist_matrix,
+                            xmn=0, xmx=GRID, ymn=0, ymx=GRID)
+  tr <- gdistance::transition(r_rast,
+                               transitionFunction = function(x) 1/mean(x),
+                               directions = 8)
+  gdistance::geoCorrection(tr, type="c")
+}
+
+tr_obj <- build_transition(resist_mat)
+
+# Compute cost distance surface FROM each patch centroid
+cost_surfaces <- vector("list", nrow(patches))
+for (i in seq_len(nrow(patches))) {
+  src <- sp::SpatialPoints(cbind(patches$x[i], patches$y[i]))
+  cost_surfaces[[i]] <- raster::as.matrix(gdistance::accCost(tr_obj, src))
+  message(sprintf("  Cost distance computed for patch P%d", i))
+}
+message("All 8 cost distance surfaces computed.")
+```
+
+## Figure 2 — Accumulated cost distance from P1 and P3
+
+```{r fig2-cost, fig.cap="Fig 2. Accumulated least-cost distance from two example patches. Left: P1 (top-left) — the barrier strongly deforms isoclines. Right: P3 (middle-left, near gap) — the gap at y=50 allows notably cheaper access to the right side."}
+p_cost1 <- ggplot(mat_to_df(cost_surfaces[[1]], "cost"), aes(x=x,y=y,fill=cost)) +
+  geom_raster() +
+  geom_point(data=patches, aes(x=x,y=y), inherit.aes=FALSE,
+             shape=21, size=2.5, fill="white", colour="grey80", stroke=0.8) +
+  geom_text(data=patches, aes(x=x,y=y,label=label), inherit.aes=FALSE,
+            size=2.3, colour="white") +
+  geom_point(data=patches[1,], aes(x=x,y=y), inherit.aes=FALSE,
+             shape=23, size=4, fill="yellow", colour="black", stroke=1.2) +
+  scale_fill_viridis_c(option="viridis", name="Cost",
+                       labels=scales::comma_format(accuracy=1)) +
+  coord_fixed(expand=FALSE) +
+  labs(title="From P1 (top-left)", x="Longitude", y="Latitude") +
+  theme_grk(9)
+
+p_cost3 <- ggplot(mat_to_df(cost_surfaces[[3]], "cost"), aes(x=x,y=y,fill=cost)) +
+  geom_raster() +
+  geom_point(data=patches, aes(x=x,y=y), inherit.aes=FALSE,
+             shape=21, size=2.5, fill="white", colour="grey80", stroke=0.8) +
+  geom_text(data=patches, aes(x=x,y=y,label=label), inherit.aes=FALSE,
+            size=2.3, colour="white") +
+  geom_point(data=patches[3,], aes(x=x,y=y), inherit.aes=FALSE,
+             shape=23, size=4, fill="yellow", colour="black", stroke=1.2) +
+  scale_fill_viridis_c(option="viridis", name="Cost",
+                       labels=scales::comma_format(accuracy=1)) +
+  coord_fixed(expand=FALSE) +
+  labs(title="From P3 (near gap — middle-left)", x="Longitude", y="Latitude") +
+  theme_grk(9)
+
+p_cost1 + p_cost3 +
+  plot_annotation(
+    title    = "Accumulated cost distance from two source patches",
+    subtitle = "Yellow diamond = source | note how the corridor gap deforms isoclines for P3",
+    theme    = theme_grk()
+  )
+```
+
+---
+
+# Step 3 — Build Pairwise Connectivity Matrices
+
+## Euclidean distance (straight-line)
+
+```{r euclid-matrix}
+# Straight-line distance between all patch centroids
+n_patches <- nrow(patches)
+
+euclid_dist <- matrix(0, n_patches, n_patches)
+for (i in 1:n_patches)
+  for (j in 1:n_patches)
+    euclid_dist[i,j] <- sqrt((patches$x[i]-patches$x[j])^2 +
+                               (patches$y[i]-patches$y[j])^2)
+
+# Convert to connectivity via Gaussian decay with σ_PO
+conn_euclidean <- exp(-euclid_dist^2 / (2 * SIGMA_PO^2))
+diag(conn_euclidean) <- NA
+
+message("Euclidean connectivity matrix built.")
+```
+
+## LCP connectivity (expert-opinion bandwidth)
+
+```{r lcp-matrix}
+# Extract cost distance between each pair from the pre-computed surfaces
+cost_dist_mat <- matrix(0, n_patches, n_patches)
+for (i in 1:n_patches) {
+  for (j in 1:n_patches) {
+    if (i == j) next
+    # Cost surface from patch i, sampled at patch j centroid
+    # Matrix row index = GRID - y + 1 (R matrix origin top-left)
+    row_j <- GRID - patches$y[j] + 1
+    col_j <- patches$x[j]
+    row_j <- max(1, min(GRID, row_j))
+    col_j <- max(1, min(GRID, col_j))
+    cost_dist_mat[i,j] <- cost_surfaces[[i]][row_j, col_j]
+  }
+}
+# Make symmetric (average both directions — small numerical differences)
+cost_dist_mat <- (cost_dist_mat + t(cost_dist_mat)) / 2
+
+# LCP connectivity: cost distance + expert σ
+conn_LCP <- exp(-cost_dist_mat^2 / (2 * SIGMA_EXPERT^2))
+diag(conn_LCP) <- NA
+
+message("LCP connectivity matrix built (σ_expert = ", SIGMA_EXPERT, ").")
+```
+
+## GRK connectivity (close-kin σ_PO)
+
+```{r grk-matrix}
+# Same cost distance matrix, but use empirical σ_PO from KINDISPERSE
+conn_GRK <- exp(-cost_dist_mat^2 / (2 * SIGMA_PO^2))
+diag(conn_GRK) <- NA
+
+message("GRK connectivity matrix built (σ_PO = ", round(SIGMA_PO, 2), ").")
+```
+
+## Genetic distance (simulated pairwise FST)
+
+::: {.callout-orange}
+**How this differs from the other methods:**  
+Pairwise FST is simulated as a function of resistance distance (the landscape-influenced path), plus realistic noise. This represents the empirical genetic data a researcher would actually collect — useful but reflecting *historical* multi-generational gene flow, not contemporary natal dispersal. Connectivity is derived by inverting the relationship (high FST = low connectivity).
+:::
+
+```{r genetic-distance-matrix}
+simulate_pairwise_fst <- function(cost_matrix, baseline = FST_BASELINE,
+                                   noise_sd = FST_NOISE) {
+  n   <- nrow(cost_matrix)
+  fst <- matrix(NA, n, n)
+
+  # Normalise cost distance to [0, 1] range for FST scaling
+  cost_vals     <- cost_matrix[lower.tri(cost_matrix)]
+  cost_range    <- max(cost_vals) - min(cost_vals)
+  cost_norm_mat <- (cost_matrix - min(cost_vals)) / cost_range
+
+  for (i in 1:n) {
+    for (j in 1:n) {
+      if (i == j) next
+      # FST scales with normalised resistance distance + Gaussian noise
+      fst_val <- baseline + 0.25 * cost_norm_mat[i,j] +
+                  rnorm(1, 0, noise_sd)
+      fst[i,j] <- max(0, min(1, fst_val))  # bounded [0, 1]
+    }
+  }
+  # Symmetrise
+  fst <- (fst + t(fst)) / 2
+  diag(fst) <- NA
+  fst
+}
+
+fst_mat <- simulate_pairwise_fst(cost_dist_mat)
+
+# Convert FST to connectivity: high FST = low connectivity
+# Rescale to [0, 1] matching the other matrices
+fst_vals <- fst_mat[!is.na(fst_mat)]
+conn_gen  <- 1 - (fst_mat - min(fst_vals, na.rm=TRUE)) /
+                   (max(fst_vals, na.rm=TRUE) - min(fst_vals, na.rm=TRUE))
+diag(conn_gen) <- NA
+
+message("Simulated pairwise FST matrix built.")
+```
+
+---
+
+# Figure 3 — GRK Kernel Maps for All 8 Patches
+
+```{r fig3-grk-maps, fig.height=10, fig.cap="Fig 3. GRK effective dispersal probability density (ρ) from each of the 8 habitat patches. Brighter cells indicate higher probability of successful effective dispersal. Note how the corridor gap (y ≈ 50) channels cross-barrier dispersal, and the secondary resistance patch attenuates dispersal in the bottom-right quadrant."}
+# Build GRK surface for each patch
+grk_df_all <- lapply(1:n_patches, function(i) {
+  cost_i <- cost_surfaces[[i]]
+  rho    <- exp(-cost_i^2 / (2 * SIGMA_PO^2))
+  rho    <- rho / max(rho, na.rm=TRUE)
+  mat_to_df(rho, "density") |>
+    mutate(patch = patches$label[i],
+           patch_f = factor(patches$label[i],
+                            levels = paste0("P", 1:8)))
+}) |> bind_rows()
+
+# Target patch markers for context
+patch_facet <- tidyr::crossing(patches, data.frame(patch_f = factor(paste0("P",1:8),
+                                                                    levels=paste0("P",1:8))))
+# Source patch highlight per facet
+source_pts <- patches |>
+  mutate(patch_f = factor(paste0("P", id), levels=paste0("P",1:8)))
+
+ggplot(grk_df_all, aes(x=x, y=y, fill=density)) +
+  geom_raster() +
+  geom_point(data=patches |>
+               tidyr::crossing(data.frame(patch_f=factor(paste0("P",1:8),
+                                                         levels=paste0("P",1:8)))),
+             aes(x=x, y=y), inherit.aes=FALSE,
+             shape=21, size=1.5, fill="white", colour="grey70", stroke=0.6) +
+  geom_point(data=source_pts, aes(x=x,y=y), inherit.aes=FALSE,
+             shape=23, size=3, fill="yellow", colour="black", stroke=1) +
+  scale_fill_gradientn(colours=HEAT_COLS, name=expression(rho),
+                       limits=c(0,1), breaks=seq(0,1,0.5)) +
+  facet_wrap(~patch_f, nrow=2) +
+  coord_fixed(expand=FALSE) +
+  labs(
+    title    = "GRK effective dispersal probability density from each source patch",
+    subtitle = bquote(rho[i%->%j] ~ " \u221d " ~
+                        exp(- R[i%->%j]^2 / (2*sigma[PO]^2)) ~
+                        ",  " ~ sigma[PO] ~ "=" ~ .(round(SIGMA_PO,1))),
+    caption  = "Yellow diamond = source patch | white circles = target patches | colour = relative dispersal probability \u03c1",
+    x="Longitude", y="Latitude"
+  ) +
+  theme_grk(9) +
+  theme(strip.text = element_text(face="bold", size=10))
+```
+
+---
+
+# Figure 4 — Pairwise Connectivity Heatmaps
+
+```{r fig4-heatmaps, fig.height=8, fig.cap="Fig 4. Pairwise connectivity matrices for all 28 patch pairs across four methods. Darker blue = stronger predicted connectivity. Note the strikingly different patterns: the Euclidean method ignores the barrier (symmetric decay), the expert-opinion LCP is broadly optimistic, the genetic distance is noisy, and the GRK gives the most conservative, landscape-informed estimate."}
+# Tidy all four matrices into one long data frame
+METHOD_LEVELS <- c("Euclidean\n(ignores landscape)",
+                   "LCP (expert-opinion σ)",
+                   "Genetic distance\n(simulated FST)",
+                   "GRK\n(close-kin σ_PO)")
+
+matrix_to_long <- function(mat, method_name) {
+  mat_df <- as.data.frame(mat)
+  colnames(mat_df) <- patches$label
+  mat_df$from <- patches$label
+  tidyr::pivot_longer(mat_df, cols = -from,
+                      names_to = "to", values_to = "connectivity") |>
+    mutate(method = method_name)
+}
+
+df_conn_long <- bind_rows(
+  matrix_to_long(conn_euclidean, METHOD_LEVELS[1]),
+  matrix_to_long(conn_LCP,       METHOD_LEVELS[2]),
+  matrix_to_long(conn_gen,       METHOD_LEVELS[3]),
+  matrix_to_long(conn_GRK,       METHOD_LEVELS[4])
+) |>
+  mutate(
+    method = factor(method, levels = METHOD_LEVELS),
+    from   = factor(from, levels = paste0("P", 8:1)),
+    to     = factor(to,   levels = paste0("P", 1:8))
+  )
+
+ggplot(df_conn_long, aes(x=to, y=from, fill=connectivity)) +
+  geom_tile(colour="white", linewidth=0.4) +
+  geom_text(aes(label = ifelse(!is.na(connectivity),
+                               sprintf("%.2f", connectivity), "")),
+            size=2.5, colour="white", fontface="bold") +
+  scale_fill_viridis_c(option="mako", direction=-1,
+                       name="Connectivity\n(0–1)",
+                       na.value="grey85",
+                       limits=c(0,1)) +
+  facet_wrap(~method, nrow=2) +
+  labs(
+    title    = "Pairwise patch connectivity — four methods compared",
+    subtitle = "P1–P3 left of barrier | P4–P8 right of barrier | numbers = connectivity score",
+    caption  = paste0(
+      "Key differences: Euclidean ignores barrier (symmetric). ",
+      "Expert LCP overestimates cross-barrier connectivity (\u03c3 = ", SIGMA_EXPERT, "). ",
+      "GRK most realistically constrains cross-barrier dispersal (\u03c3\u209a\u2092 = ",
+      round(SIGMA_PO, 1), ")."
+    ),
+    x="To patch", y="From patch"
+  ) +
+  theme_grk() +
+  theme(
+    axis.text       = element_text(size=10, face="bold"),
+    panel.grid      = element_blank(),
+    legend.position = "right"
+  )
+```
+
+---
+
+# Figure 5 — Network Diagrams
+
+```{r fig5-network, fig.height=9, fig.cap="Fig 5. Patch connectivity network under each method. Node positions reflect true spatial locations. Edge thickness and opacity encode connectivity strength (only edges with connectivity > 0.05 shown for clarity). The GRK network (bottom-right) correctly shows sparse cross-barrier linkages channelled through the corridor gap, while the Euclidean network (top-left) shows artifactual symmetric connections."}
+# Use true x/y coordinates as node positions
+node_layout <- as.matrix(patches[, c("x","y")])
+rownames(node_layout) <- patches$label
+
+# Assign sides for node colouring
+patches <- patches |>
+  mutate(side = ifelse(x < BARRIER_X - BARRIER_HALF, "Left",
+                       ifelse(x > BARRIER_X + BARRIER_HALF, "Right", "Gap")))
+
+CONN_THRESHOLD <- 0.05   # suppress very weak edges for readability
+
+plot_network <- function(conn_mat, method_title,
+                          node_df = patches, threshold = CONN_THRESHOLD) {
+  n   <- nrow(conn_mat)
+  lbl <- node_df$label
+
+  # Build edge data frame (upper triangle only — undirected)
+  edges <- data.frame()
+  for (i in 1:(n-1)) {
+    for (j in (i+1):n) {
+      v <- conn_mat[i,j]
+      if (!is.na(v) && v >= threshold)
+        edges <- rbind(edges, data.frame(
+          x1   = node_df$x[i], y1 = node_df$y[i],
+          x2   = node_df$x[j], y2 = node_df$y[j],
+          conn = v,
+          from = lbl[i], to = lbl[j]
+        ))
+    }
+  }
+
+  ggplot() +
+    # Resistance surface as faint background
+    geom_raster(data = mat_to_df(resist_mat, "resistance") |>
+                  mutate(resistance_s = scales::rescale(resistance, to=c(0,0.3))),
+                aes(x=x, y=y, alpha=resistance_s), fill="#2c3e50") +
+    scale_alpha_identity() +
+    # Barrier indicator
+    annotate("rect",
+             xmin=BARRIER_X-BARRIER_HALF, xmax=BARRIER_X+BARRIER_HALF,
+             ymin=0, ymax=GRID, alpha=0.25, fill="#c0392b") +
+    # Edges
+    geom_segment(data=edges,
+                 aes(x=x1, y=y1, xend=x2, yend=y2,
+                     linewidth=conn, alpha=conn),
+                 colour="#f39c12", lineend="round") +
+    scale_linewidth_continuous(range=c(0.3, 3.5), guide="none") +
+    # Nodes
+    geom_point(data=node_df,
+               aes(x=x, y=y, fill=side),
+               shape=21, size=5, colour="white", stroke=1.2) +
+    geom_text(data=node_df,
+              aes(x=x, y=y, label=label),
+              size=2.4, fontface="bold", colour="white") +
+    scale_fill_manual(values=c("Left"="#2980b9","Right"="#27ae60","Gap"="#e74c3c"),
+                      name="Patch side") +
+    scale_alpha_continuous(range=c(0.15, 0.85), guide="none") +
+    coord_fixed(xlim=c(0,GRID), ylim=c(0,GRID), expand=FALSE) +
+    labs(title=method_title,
+         x="Longitude", y="Latitude") +
+    theme_grk(9) +
+    theme(
+      panel.background = element_rect(fill="#1a1a2e", colour=NA),
+      plot.background  = element_rect(fill="white",  colour=NA),
+      legend.position  = "none"
+    )
+}
+
+p_net1 <- plot_network(conn_euclidean, "Euclidean (straight-line)")
+p_net2 <- plot_network(conn_LCP,       paste0("LCP (expert σ = ", SIGMA_EXPERT, ")"))
+p_net3 <- plot_network(conn_gen,       "Genetic distance (simulated FST)")
+p_net4 <- plot_network(conn_GRK,       paste0("GRK (σ_PO = ", round(SIGMA_PO,1), ")"))
+
+(p_net1 | p_net2) / (p_net3 | p_net4) +
+  plot_annotation(
+    title    = "Patch connectivity networks — four methods",
+    subtitle = "Edge thickness = connectivity strength (edges < 0.05 suppressed) | Blue = left-side patches | Green = right-side patches",
+    caption  = paste0("Red band = high-cost barrier | GRK correctly shows sparser cross-barrier ",
+                      "connectivity funnelled through the corridor gap"),
+    theme = theme_grk() +
+      theme(plot.title    = element_text(size=13, face="bold", hjust=0.5),
+            plot.subtitle = element_text(size=10, color="grey45", hjust=0.5))
+  )
+```
+
+---
+
+# Figure 6 — Focal Pair Comparison (Bar Chart)
+
+```{r fig6-barchart, fig.cap="Fig 6. Connectivity scores for eight ecologically informative patch pairs, comparing all four methods. Pairs are ordered by their GRK connectivity (red). The divergence between methods is greatest for cross-barrier pairs (e.g. P1-P4, P2-P5), where the Euclidean method ignores the barrier and the expert-opinion LCP overestimates how much dispersal gets through."}
+# Select the most informative pairs for demonstration
+focal_pairs <- list(
+  c(1,2),   # same side, short distance
+  c(1,3),   # same side, moderate distance
+  c(3,6),   # P3 near gap → P6 directly opposite gap  [KEY CORRIDOR PAIR]
+  c(1,4),   # cross-barrier, similar latitude, gap accessible
+  c(2,5),   # cross-barrier, similar latitude, gap less accessible
+  c(1,6),   # cross-barrier, P1 top-left → P6 middle-right
+  c(4,6),   # same side (right), moderate distance
+  c(5,8)    # same side (right), short distance
+)
+
+pair_labels <- c(
+  "P1–P2 (same side, near)",
+  "P1–P3 (same side, moderate)",
+  "P3–P6 (gap corridor — key pair)",
+  "P1–P4 (cross-barrier, near gap)",
+  "P2–P5 (cross-barrier, far from gap)",
+  "P1–P6 (cross-barrier, far)",
+  "P4–P6 (same side, moderate)",
+  "P5–P8 (same side, short)"
+)
+
+get_conn <- function(mat, i, j) ifelse(is.na(mat[i,j]), NA, mat[i,j])
+
+df_bar <- lapply(seq_along(focal_pairs), function(k) {
+  p <- focal_pairs[[k]]
+  i <- p[1]; j <- p[2]
+  data.frame(
+    pair   = pair_labels[k],
+    method = factor(c("Euclidean", "LCP (expert)", "Genetic dist.", "GRK"),
+                    levels = c("Euclidean", "LCP (expert)", "Genetic dist.", "GRK")),
+    conn   = c(get_conn(conn_euclidean, i, j),
+               get_conn(conn_LCP,       i, j),
+               get_conn(conn_gen,       i, j),
+               get_conn(conn_GRK,       i, j)),
+    is_cross = patches$side[i] != patches$side[j]
+  )
+}) |> bind_rows()
+
+# Order pairs by GRK connectivity
+grk_order <- df_bar |>
+  filter(method == "GRK") |>
+  arrange(conn) |>
+  pull(pair)
+df_bar <- df_bar |>
+  mutate(pair = factor(pair, levels = grk_order))
+
+method_cols <- c(
+  "Euclidean"     = "#4e9af1",
+  "LCP (expert)"  = "#f4a261",
+  "Genetic dist." = "#57cc99",
+  "GRK"           = "#e63946"
+)
+
+ggplot(df_bar, aes(x=conn, y=pair, fill=method)) +
+  geom_col(position=position_dodge(width=0.75), width=0.65) +
+  geom_vline(xintercept=0, linewidth=0.3, colour="grey30") +
+  # Flag cross-barrier pairs with a bracket
+  annotate("rect", xmin=-0.01, xmax=1.02,
+           ymin=2.5, ymax=6.5,
+           alpha=0.04, fill="#c0392b") +
+  annotate("text", x=1.01, y=4.5,
+           label="Cross-\nbarrier\npairs", size=2.6,
+           colour="#c0392b", hjust=0, lineheight=0.9) +
+  scale_fill_manual(values=method_cols, name="Method") +
+  scale_x_continuous(limits=c(0, 1.05), breaks=seq(0,1,0.2),
+                     labels=scales::number_format(accuracy=0.1),
+                     expand=expansion(mult=c(0,0.01))) +
+  labs(
+    title    = "Patch-pair connectivity — four methods compared",
+    subtitle = "Ordered by GRK connectivity (red) | shaded region = cross-barrier pairs",
+    caption  = paste0(
+      "Cross-barrier pairs most clearly reveal method differences. ",
+      "Euclidean overestimates (ignores barrier). ",
+      "Expert LCP overestimates (\u03c3 too large). ",
+      "GRK gives the most conservative, empirically grounded estimate."
+    ),
+    x = "Connectivity score (0–1)",
+    y = NULL
+  ) +
+  theme_grk() +
+  theme(
+    legend.position = c(0.87, 0.18),
+    legend.background = element_rect(fill=alpha("white",0.85), colour=NA),
+    axis.text.y = element_text(size=9)
+  )
+```
+
+---
+
+# Figure 7 — Cross-barrier Connectivity Deep-dive
+
+```{r fig7-crossbarrier, fig.height=5, fig.cap="Fig 7. GRK kernel maps for the three cross-barrier pairs involving P3 (the patch closest to the corridor gap). The gap at y = 50 acts as a funnel, and the probability of reaching right-side patches declines as their y-coordinate diverges from the gap centre."}
+cross_pairs <- list(
+  list(src=3, tgt=4, lab="P3 → P4  (gap-aligned, near)"),
+  list(src=3, tgt=6, lab="P3 → P6  (directly through gap)"),
+  list(src=3, tgt=5, lab="P3 → P5  (gap misaligned, far)")
+)
+
+plots_cross <- lapply(cross_pairs, function(cp) {
+  cost_i <- cost_surfaces[[cp$src]]
+  rho    <- exp(-cost_i^2 / (2 * SIGMA_PO^2))
+  rho    <- rho / max(rho, na.rm=TRUE)
+
+  ggplot(mat_to_df(rho, "density"), aes(x=x, y=y, fill=density)) +
+    geom_raster() +
+    geom_point(data=patches, aes(x=x,y=y), inherit.aes=FALSE,
+               shape=21, size=2.5, fill="white", colour="grey70", stroke=0.8) +
+    geom_text(data=patches, aes(x=x,y=y,label=label), inherit.aes=FALSE,
+              size=2.4, colour="white", fontface="bold") +
+    # Source and target highlighted
+    geom_point(data=patches[cp$src,], aes(x=x,y=y), inherit.aes=FALSE,
+               shape=23, size=4.5, fill="yellow", colour="black", stroke=1.2) +
+    geom_point(data=patches[cp$tgt,], aes(x=x,y=y), inherit.aes=FALSE,
+               shape=21, size=4.5, fill="#e74c3c", colour="black", stroke=1.2) +
+    # Connectivity score annotation
+    annotate("text", x=2, y=5,
+             label=sprintf("\u03c1 = %.3f",
+                            conn_GRK[cp$src, cp$tgt]),
+             size=3, colour="white", hjust=0, fontface="bold") +
+    scale_fill_gradientn(colours=HEAT_COLS, limits=c(0,1),
+                         name=expression(rho), breaks=c(0,0.5,1)) +
+    coord_fixed(expand=FALSE) +
+    labs(title=cp$lab, x="Longitude", y="Latitude") +
+    theme_grk(9) +
+    theme(legend.position="none")
+})
+
+plots_cross[[1]] + plots_cross[[2]] + plots_cross[[3]] +
+  plot_annotation(
+    title    = "GRK cross-barrier dispersal: P3 as source",
+    subtitle = "Yellow = source (P3) | Red = target | \u03c1 score = GRK connectivity value at target",
+    caption  = "The corridor gap (y \u2248 50) acts as the primary dispersal conduit. Gap alignment strongly determines cross-barrier connectivity.",
+    theme    = theme_grk() +
+      theme(plot.title=element_text(size=13, face="bold", hjust=0.5),
+            plot.subtitle=element_text(size=10, color="grey45", hjust=0.5))
+  )
+```
+
+---
+
+# Summary Tables
+
+## Method comparison across all pairs
+
+```{r summary-all-pairs}
+# Summarise connectivity by within- vs cross-barrier pairs
+classify_pair <- function(i, j) {
+  si <- patches$side[i]; sj <- patches$side[j]
+  if (si == sj) "Within-side" else "Cross-barrier"
+}
+
+summary_rows <- lapply(1:(n_patches-1), function(i) {
+  lapply((i+1):n_patches, function(j) {
+    data.frame(
+      Pair        = paste0(patches$label[i],"–",patches$label[j]),
+      Type        = classify_pair(i,j),
+      Euclidean   = round(conn_euclidean[i,j], 3),
+      LCP_expert  = round(conn_LCP[i,j],       3),
+      Genetic     = round(conn_gen[i,j],        3),
+      GRK         = round(conn_GRK[i,j],        3)
+    )
+  }) |> bind_rows()
+}) |> bind_rows()
+
+kable(summary_rows,
+      caption="Table 3. Full pairwise connectivity matrix — all 28 pairs",
+      col.names=c("Pair","Type","Euclidean","LCP (expert)","Genetic dist.","GRK"),
+      align=c("l","c","c","c","c","c")) |>
+  kable_styling(bootstrap_options=c("striped","hover","condensed"),
+                full_width=TRUE) |>
+  row_spec(which(summary_rows$Type=="Cross-barrier"),
+           background="#fdf2f2") |>
+  column_spec(6, bold=TRUE, background="#eaf4fb")
+```
+
+## Mean connectivity by pair type
+
+```{r summary-by-type}
+summary_rows |>
+  group_by(Type) |>
+  summarise(
+    `Mean — Euclidean`   = round(mean(Euclidean,  na.rm=TRUE), 3),
+    `Mean — LCP`         = round(mean(LCP_expert, na.rm=TRUE), 3),
+    `Mean — Genetic`     = round(mean(Genetic,    na.rm=TRUE), 3),
+    `Mean — GRK`         = round(mean(GRK,        na.rm=TRUE), 3),
+    n_pairs              = n()
+  ) |>
+  kable(caption="Table 4. Mean connectivity by pair type across four methods",
+        align=c("l","c","c","c","c","c")) |>
+  kable_styling(bootstrap_options=c("striped","hover","condensed"),
+                full_width=FALSE) |>
+  column_spec(5, bold=TRUE, background="#eaf4fb")
+```
+
+## Sigma comparison
+
+```{r sigma-table}
+data.frame(
+  Method         = c("Euclidean","LCP (expert)","Genetic dist.","GRK"),
+  `Distance`     = c("Straight-line","Cost (Dijkstra)","Cost (Dijkstra)","Cost (Dijkstra)"),
+  `σ source`     = c("Close-kin (σ_PO)","Expert opinion","N/A — empirical FST","Close-kin (σ_PO)"),
+  `σ value`      = c(round(SIGMA_PO,2), SIGMA_EXPERT, "—", round(SIGMA_PO,2)),
+  `Temporal scale` = c("Contemporary","Assumed","Historical","Contemporary"),
+  `Key limitation` = c("Ignores landscape",
+                        "Arbitrary bandwidth",
+                        "Temporal lag; noisy",
+                        "—")
+) |>
+  kable(caption="Table 5. Method comparison summary",
+        col.names=c("Method","Distance metric","σ source",
+                    "σ value","Temporal scale","Key limitation"),
+        align=c("l","c","l","c","c","l")) |>
+  kable_styling(bootstrap_options=c("striped","hover","condensed"),
+                full_width=TRUE) |>
+  row_spec(4, bold=TRUE, background="#eaf4fb")
+```
+
+::: {.callout-green}
+**Key simulation findings**
+
+1. **Euclidean** overestimates cross-barrier connectivity by ignoring the resistance cost of the barrier entirely — symmetric decay around each source.
+2. **Expert-opinion LCP** is landscape-aware but the overestimated bandwidth (σ = `r SIGMA_EXPERT` vs true σ = `r SIGMA_TRUE`) means it substantially overestimates how far effective dispersal reaches across the barrier.
+3. **Genetic distance** captures landscape effects but carries noise and reflects historical multi-generational gene flow rather than contemporary natal dispersal.
+4. **GRK** combines the correctly estimated empirical bandwidth from close-kin data (σ_PO = `r round(SIGMA_PO, 2)`) with landscape-realistic cost distances, giving the most conservative and ecologically defensible cross-barrier connectivity estimates — channelled realistically through the corridor gap.
+:::
+
+---
+
+# Session Info {.unnumbered}
+
+```{r session}
+sessionInfo()
+```
